@@ -214,6 +214,10 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
             u8* backing = impl.BackingBase() + phys_handle->second.base + start_in_dma;
             u64 copy_size = std::min<u64>(size, phys_handle->second.size - start_in_dma);
             memcpy(backing, data, copy_size);
+            // A write can span several physical runs. Every run gets its own part of the source,
+            // not the first part over and over, which is what happened when the pointer stayed
+            // where it started: a guest range backed by more than one run was written back wrong.
+            data = static_cast<const u8*>(data) + copy_size;
             size -= copy_size;
         }
     }

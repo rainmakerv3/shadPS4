@@ -118,35 +118,14 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
 
 template <typename ProgramRegs>
 Shader::ShaderParams PipelineCache::ProgramParams(const ProgramRegs& pgm) {
-    const u32* code = pgm.template Address<u32*>();
-    // Programs are placed at large alignments, so their addresses only differ in high bits.
-    auto& hint = binary_info_hints[(reinterpret_cast<uintptr_t>(code) * 0x9E3779B97F4A7C15ULL) >>
-                                   (64 - std::countr_zero(binary_info_hints.size()))];
-    // Read since the game last could have changed it, see Liverpool::sync_count.
-    if (hint.code != code || hint.sync_count != liverpool->sync_count) {
-        const AmdGpu::BinaryInfo* bininfo = nullptr;
-        if (hint.code == code) {
-            const auto* hinted = std::bit_cast<const AmdGpu::BinaryInfo*>(code + hint.offset);
-            if (hinted->Valid()) {
-                bininfo = hinted;
-            }
-        }
-        if (!bininfo) {
-            bininfo = &AmdGpu::SearchBinaryInfo(code);
-        }
-        hint = {
-            .code = code,
-            .offset = static_cast<u32>(reinterpret_cast<const u32*>(bininfo) - code),
-            .length = bininfo->length,
-            .hash = bininfo->shader_hash,
-            .sync_count = liverpool->sync_count,
-        };
-    }
-    return {
-        .user_data = pgm.user_data,
-        .code = std::span{code, hint.length / sizeof(u32)},
-        .hash = hint.hash,
-    };
+    // Read every time: the game can load a program at an address it used before, and a shorter one
+    // leaves the binary info of the program it replaced after it, where it still passes the
+    // signature check. Remembering the binary info for an address would then bound the code by the
+    // length of the old program and the code would be decoded past its end. The binary info also
+    // says how long the code is, so it cannot be read only once per sync either: the game can
+    // write the program while the GPU thread is still reading the address for the command buffer
+    // that binds it.
+    return AmdGpu::GetParams(pgm);
 }
 
 const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStage l_stage) {
@@ -742,6 +721,15 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+    // A program ends with s_endpgm, and the binary info says where it ends. When the last dword is
+    // something else, the binary info is not this code's, and the decoder goes on into whatever
+    // the game left there, which can be a token with no encoding, and stops the emulator.
+    if (code.size() >= 2 && code.back() != 0xBF810000u) {
+        LOG_DEBUG(Render_Vulkan,
+                  "{} shader {:#x} code of {} dwords ends with {:#010x}, not s_endpgm; the "
+                  "binary info does not describe this code",
+                  info.hw_stage, info.pgm_hash, code.size(), code.back());
+    }
 
     // Workers translate several shaders at once, so each has pools of its own.
     thread_local Shader::Pools pools;

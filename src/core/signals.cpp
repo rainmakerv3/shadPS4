@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <string>
 #include <fmt/format.h>
 #include "common/arch.h"
 #include "common/assert.h"
@@ -9,6 +11,7 @@
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
+#include "core/linker.h"
 #include "core/memory_remap_guard.h"
 #include "core/signals.h"
 #include "emulator.h"
@@ -26,7 +29,92 @@ static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 
 namespace Core {
 
+namespace {
+
+// Naughty Dog's assert macro prints its message and then ends with `int 0x41`, and the code after
+// the interrupt carries on with its work: the interrupt is a debug break, not a fatal fault. The
+// retail kernel appears to step over it, so do the same instead of stopping the emulator at the
+// first assert. Only the first few are logged, a game can take this path thousands of times.
+std::atomic<u32> int_0x41_break_count{0};
+
+bool IsInt0x41DebugBreak(void* context) {
 #if defined(_WIN32)
+    // Windows reports the interrupt as an access violation at the instruction itself. Read the
+    // opcode through the OS so that a RIP which is not mapped cannot fault again in here.
+    u8 bytes[2];
+    SIZE_T read = 0;
+    return ReadProcessMemory(GetCurrentProcess(), Common::GetRip(context), bytes, sizeof(bytes),
+                             &read) &&
+           read == sizeof(bytes) && bytes[0] == 0xCD && bytes[1] == 0x41;
+#elif defined(ARCH_X86_64)
+    const auto* bytes = static_cast<const u8*>(Common::GetRip(context));
+    return bytes[0] == 0xCD && bytes[1] == 0x41;
+#else
+    return false;
+#endif
+}
+
+void StepOverInt0x41DebugBreak(void* context, const void* address) {
+    const u32 seen = int_0x41_break_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (seen <= 32) {
+        LOG_DEBUG(Debug, "Stepping over an int 0x41 debug break at {} ({} seen)", address, seen);
+    }
+    Common::IncrementRip(context, 2);
+}
+
+} // namespace
+
+#if defined(_WIN32)
+
+namespace {
+
+/// Describes a guest address as the loaded module that contains it plus the offset into that
+/// module, so that the faulting instruction can be found in a disassembly.
+std::string DescribeGuestAddress(u64 address) {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    if (linker != nullptr) {
+        if (const auto* module = linker->FindByAddress(address); module != nullptr) {
+            return fmt::format("{} + {:#x}", module->name, address - module->GetBaseAddress());
+        }
+    }
+    return "not in any loaded module";
+}
+
+/// Logs what the faulting instruction was doing and the guest registers, so that an unhandled
+/// exception can be understood from the log alone. A crash inside guest code is usually a wild
+/// pointer in a register, and which one it is narrows it down to the code that produced it.
+void LogExceptionDetails(EXCEPTION_POINTERS* pExp) {
+    if (pExp == nullptr) {
+        return;
+    }
+    const auto* record = pExp->ExceptionRecord;
+    const auto* ctx = pExp->ContextRecord;
+    if (record == nullptr || ctx == nullptr) {
+        return;
+    }
+
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        record->NumberParameters >= 2) {
+        const u64 operation = record->ExceptionInformation[0];
+        const char* description =
+            operation == 0 ? "Read from" : operation == 1 ? "Write to" : "Executed at";
+        const u64 fault_address = record->ExceptionInformation[1];
+        LOG_CRITICAL(Debug, "  {} {:#x} ({})", description, fault_address,
+                     DescribeGuestAddress(fault_address));
+    }
+
+    LOG_CRITICAL(Debug, "  rip {:#x} ({}), rsp {:#x}, rbp {:#x}", ctx->Rip,
+                 DescribeGuestAddress(ctx->Rip), ctx->Rsp, ctx->Rbp);
+    LOG_CRITICAL(Debug, "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x}", ctx->Rax, ctx->Rbx,
+                 ctx->Rcx, ctx->Rdx);
+    LOG_CRITICAL(Debug, "  rsi {:#x} rdi {:#x} r8 {:#x} r9 {:#x}", ctx->Rsi, ctx->Rdi, ctx->R8,
+                 ctx->R9);
+    LOG_CRITICAL(Debug, "  r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x}", ctx->R10, ctx->R11, ctx->R12,
+                 ctx->R13);
+    LOG_CRITICAL(Debug, "  r14 {:#x} r15 {:#x}", ctx->R14, ctx->R15);
+}
+
+} // Anonymous namespace
 
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     using namespace Libraries::Kernel;
@@ -40,6 +128,19 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     if (pExp != nullptr && pExp->ExceptionRecord != nullptr) {
         code = pExp->ExceptionRecord->ExceptionCode;
         address = pExp->ExceptionRecord->ExceptionAddress;
+    }
+
+    // Naughty Dog's asserts end with `int 0x41` and the code after it recovers and carries on, so
+    // let it through instead of stopping the emulator. Windows reports the interrupt as an access
+    // violation at the instruction itself, with no faulting address: keep the check to those
+    // faults so ordinary page faults do not pay for reading the opcode.
+    if (code == EXCEPTION_ACCESS_VIOLATION && pExp != nullptr && pExp->ContextRecord != nullptr &&
+        pExp->ExceptionRecord->NumberParameters >= 2 &&
+        (pExp->ExceptionRecord->ExceptionInformation[1] == 0 ||
+         pExp->ExceptionRecord->ExceptionInformation[1] == ~0ull) &&
+        IsInt0x41DebugBreak(pExp)) {
+        StepOverInt0x41DebugBreak(pExp, address);
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
 
     if (code == EXCEPTION_ACCESS_VIOLATION && pExp->ExceptionRecord->NumberParameters >= 2) {
@@ -158,6 +259,7 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         use_static_windows_guest_red_zone_protection ? static_protection_exception : true;
     if (report_unhandled) {
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}", code, address);
+        LogExceptionDetails(pExp);
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
     }
 
@@ -284,6 +386,13 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
     switch (sig) {
     case SIGSEGV:
     case SIGBUS: {
+        // Naughty Dog's assert break faults at a null address on Linux and macOS.
+        if (info != nullptr && info->si_addr == nullptr &&
+            !Common::IsWriteError(raw_context) && !Common::IsExecuteError(raw_context) &&
+            IsInt0x41DebugBreak(raw_context)) {
+            StepOverInt0x41DebugBreak(raw_context, code_address);
+            return;
+        }
         const bool is_write = Common::IsWriteError(raw_context);
         const bool is_exec = Common::IsExecuteError(raw_context);
         if (!signals->DispatchAccessViolation(raw_context, info->si_addr)) {

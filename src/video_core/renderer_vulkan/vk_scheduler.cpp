@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "common/assert.h"
@@ -28,6 +29,58 @@ Scheduler::CostCounts CountCosts() {
         Common::Perf::Total(Counter::Draws),        Common::Perf::Total(Counter::Dispatches),
         Common::Perf::Total(Counter::Barriers),     Common::Perf::Total(Counter::RenderPasses),
         Common::Perf::Total(Counter::WorkSwitches), Common::Perf::Total(Counter::SwitchBarriers)};
+}
+
+/// Logs what the driver says about why the device was lost, so the next run can tell a shader
+/// that read or wrote outside its buffer (the address is the one it faulted on) from a GPU that
+/// stopped answering.
+void LogDeviceFault(const Instance& instance) {
+    if (!instance.IsDeviceFaultSupported()) {
+        LOG_CRITICAL(Render_Vulkan,
+                     "The device was lost and this driver cannot say why (VK_EXT_device_fault "
+                     "is unavailable)");
+        return;
+    }
+
+    std::array<vk::DeviceFaultAddressInfoEXT, 8> address_infos{};
+    std::array<vk::DeviceFaultVendorInfoEXT, 4> vendor_infos{};
+    vk::DeviceFaultCountsEXT counts{
+        .addressInfoCount = static_cast<u32>(address_infos.size()),
+        .vendorInfoCount = static_cast<u32>(vendor_infos.size()),
+    };
+    vk::DeviceFaultInfoEXT fault_info{
+        .pAddressInfos = address_infos.data(),
+        .pVendorInfos = vendor_infos.data(),
+    };
+    // vulkan-hpp only exposes this as a raw dispatcher entry point, there is no vk::Device member.
+    const vk::Result result = static_cast<vk::Result>(
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT(
+            static_cast<VkDevice>(instance.GetDevice()),
+            reinterpret_cast<VkDeviceFaultCountsEXT*>(&counts),
+            reinterpret_cast<VkDeviceFaultInfoEXT*>(&fault_info)));
+    if (result != vk::Result::eSuccess) {
+        LOG_CRITICAL(Render_Vulkan, "The device was lost and its fault could not be read: {}",
+                     vk::to_string(result));
+        return;
+    }
+
+    LOG_CRITICAL(Render_Vulkan, "The device was lost: {}", fault_info.description.data());
+    const u32 address_count = std::min<u32>(counts.addressInfoCount,
+                                            static_cast<u32>(address_infos.size()));
+    for (u32 i = 0; i < address_count; i++) {
+        const auto& fault = address_infos[i];
+        LOG_CRITICAL(Render_Vulkan, "  {} address {:#x} (within {:#x})",
+                     vk::to_string(fault.addressType),
+                     static_cast<u64>(fault.reportedAddress),
+                     static_cast<u64>(fault.addressPrecision));
+    }
+    const u32 vendor_count =
+        std::min<u32>(counts.vendorInfoCount, static_cast<u32>(vendor_infos.size()));
+    for (u32 i = 0; i < vendor_count; i++) {
+        const auto& fault = vendor_infos[i];
+        LOG_CRITICAL(Render_Vulkan, "  vendor fault '{}' code {:#x} data {:#x}",
+                     fault.description.data(), fault.vendorFaultCode, fault.vendorFaultData);
+    }
 }
 
 } // Anonymous namespace
@@ -805,6 +858,12 @@ void Scheduler::SubmitRecorded(const SubmitInfo& info, u64 signal_value) {
         ImGui::Core::TextureManager::Submit();
     }
     auto submit_result = queue.submit(submit_info, info.fence);
+    if (submit_result == vk::Result::eErrorDeviceLost) [[unlikely]] {
+        LOG_CRITICAL(Render_Vulkan,
+                     "Device lost submitting {} command buffers, {} waits, {} signals, tick {}",
+                     recorded.size(), info.num_wait_semas, info.num_signal_semas, signal_value);
+        LogDeviceFault(instance);
+    }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     recorded.clear();
 

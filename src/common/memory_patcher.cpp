@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <codecvt>
+#include <cstring>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <nlohmann/json.hpp>
 #include <pugixml.hpp>
 #include "common/elf_info.h"
@@ -220,6 +223,120 @@ void ApplyPatchesFromXML(std::filesystem::path path) {
     }
 }
 
+namespace {
+
+/// A fix for guest code that the emulator has to apply itself, for a game that would otherwise
+/// crash in a way no setting can avoid.
+struct BuiltinPatch {
+    /// Module the offsets are relative to. Only applied when the boot module is this one, because
+    /// that is the only module whose base the patcher knows.
+    std::string_view module;
+    /// Game serials the patch is for. Empty means any. The serial alone is not enough to tell the
+    /// games of a collection apart, so it is checked together with the module name.
+    std::span<const std::string_view> serials;
+    /// Offset of `window` from the module base.
+    uint64_t window_offset;
+    /// The code the patch expects to find. Checked before writing, so that another game version,
+    /// or a patch file that already changed the site, is left alone.
+    std::span<const uint8_t> window;
+    /// Offset of the bytes to replace, relative to `window_offset`.
+    uint64_t patch_offset;
+    /// What to write there.
+    std::span<const uint8_t> replacement;
+    /// What the patch does, for the log.
+    std::string_view name;
+};
+
+// All serials of Uncharted: The Nathan Drake Collection, which ships Uncharted 1, 2 and 3 in one
+// package: the serial names the collection, big3-ps4_Shipping.elf names the third game in it.
+constexpr std::string_view kUnchartedCollectionSerials[] = {
+    "CUSA01399", "CUSA02320", "CUSA02343", "CUSA02344", "CUSA02826",
+};
+
+// Uncharted 3, spherecastMain (havok-wws-cast.cpp:547). The game asserts when a collision object
+// carries a rigid body handle past the end of the rigid body table, then reads the table with
+// that handle and dereferences whatever pointer sits past its last entry. The assert is only a
+// check, the crash is that read. Replace the `int 0x41` with a jump to the game's own "this
+// object has no body, drop it" path: the assert message still prints, only the wild read is
+// skipped.
+constexpr uint8_t kSpherecastWindow[] = {
+    0x48, 0xBF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, // movabs $-0x100000000, %rdi
+    0xCD, 0x41,                                                 // int 0x41
+    0x4D, 0x85, 0xED,                                           // test %r13, %r13
+    0x74, 0x0F,                                                 // je +0xf
+};
+constexpr uint8_t kSpherecastJump[] = {0xEB, 0x14}; // jmp +0x14, to the "no body" path
+
+// Uncharted 3, ParticleRenderer::AssertRenderJobsNotRunning (particle-renderer.cpp:0x2E1). The
+// helper reads seven job-counter pointers out of the renderer and prints a message for every
+// counter that is still non-zero. A particle renderer can outlive the direct-memory block its
+// counters were allocated in, so one of the pointers can be an address that is no longer mapped.
+// The assert then faults while trying to print "N ... jobs still running!" instead of letting the
+// game continue, which is what happens after the intro cutscene. The helper is diagnostic only
+// and returns nothing, so let it return immediately: the game then carries on exactly as it does
+// on hardware, it just no longer prints those messages.
+constexpr uint8_t kAssertRenderJobsWindow[] = {
+    0x55,                                                 // push %rbp
+    0x48, 0x89, 0xE5,                                     // mov %rsp, %rbp
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, // push r15/r14/r13/r12/rbx
+    0x48, 0x83, 0xEC, 0x18,                               // sub $0x18, %rsp
+};
+constexpr uint8_t kReturn[] = {0xC3}; // ret
+
+constexpr BuiltinPatch kBuiltinPatches[] = {
+    {"big3-ps4_Shipping.elf", kUnchartedCollectionSerials, 0x114EC29, kSpherecastWindow, 10,
+     kSpherecastJump,
+     "Uncharted 3: skip collision objects with an out-of-range rigid body handle"},
+    {"big3-ps4_Shipping.elf", kUnchartedCollectionSerials, 0xEB9EC0, kAssertRenderJobsWindow, 0,
+     kReturn,
+     "Uncharted 3: do not read particle job counters from a released direct-memory block"},
+};
+
+/// Applies the built-in patches, after the patch files have had their turn.
+void ApplyBuiltinPatches() {
+    for (const auto& patch : kBuiltinPatches) {
+        if (g_eboot_name != patch.module) {
+            continue;
+        }
+        // The serial is only known once the game's metadata has been read; when it is empty the
+        // exact code check below is the only filter.
+        if (!patch.serials.empty() && !g_game_serial.empty() &&
+            std::find(patch.serials.begin(), patch.serials.end(), g_game_serial) ==
+                patch.serials.end()) {
+            continue;
+        }
+        if (patch.window_offset + patch.window.size() > g_eboot_image_size) {
+            LOG_DEBUG(Loader, "Not applying '{}': its code is outside the module", patch.name);
+            continue;
+        }
+
+        const uint64_t window_address = g_eboot_address + patch.window_offset;
+        auto* window = reinterpret_cast<uint8_t*>(window_address);
+        if (std::memcmp(window, patch.window.data(), patch.window.size()) != 0) {
+            // A patch file may have rewritten the site already; that is a legitimate override.
+            std::vector<uint8_t> patched(patch.window.begin(), patch.window.end());
+            std::copy(patch.replacement.begin(), patch.replacement.end(),
+                      patched.begin() + patch.patch_offset);
+            if (std::memcmp(window, patched.data(), patched.size()) == 0) {
+                LOG_DEBUG(Loader, "Built-in patch '{}' is already applied", patch.name);
+            } else {
+                LOG_DEBUG(Loader,
+                          "Not applying '{}': the code at {:#x} is not what this build "
+                          "expects (different game version?)",
+                          patch.name, window_address);
+            }
+            continue;
+        }
+
+        std::memcpy(window + patch.patch_offset, patch.replacement.data(),
+                    patch.replacement.size());
+        LOG_DEBUG(Loader, "Applied built-in patch: {} ({:#x})", patch.name,
+                  window_address + patch.patch_offset);
+    }
+}
+
+} // namespace
+
 void OnGameLoaded() {
     std::filesystem::path patch_dir = Common::FS::GetUserPath(Common::FS::PathType::PatchesDir);
     if (!patch_file.empty()) {
@@ -273,6 +390,7 @@ void OnGameLoaded() {
         }
     }
     ApplyPendingPatches();
+    ApplyBuiltinPatches();
 }
 
 void AddPatchToQueue(const patchInfo& patchToAdd) {

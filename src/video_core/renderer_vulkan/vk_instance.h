@@ -48,6 +48,11 @@ public:
         return *device;
     }
 
+    /// Returns true if the device can report why it was lost.
+    bool IsDeviceFaultSupported() const {
+        return device_fault;
+    }
+
     /// Returns the VMA allocator handle
     VmaAllocator GetAllocator() const {
         return allocator;
@@ -521,6 +526,7 @@ private:
     u32 queue_family_index{0};
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
+    bool device_fault{};
     bool amd_shader_explicit_vertex_parameter{};
     bool depth_clip_control{};
     bool depth_clip_enable{};

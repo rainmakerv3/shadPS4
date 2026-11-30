@@ -71,7 +71,9 @@ struct Liverpool {
     /// Changes whenever a command buffer is taken up and wherever going through one can wait for
     /// the CPU. Games only change memory a command buffer reads, like the code of its shaders,
     /// once they know the GPU is done with it, or before what it waits for, so memory read since
-    /// the last change reads the same until the next.
+    /// the last change reads the same until the next. This did not hold for the code of shaders:
+    /// a game that loads a shorter program at an address it used before leaves the old binary info
+    /// behind it, so the pipeline cache reads a program's binary info every time it uses it.
     u64 sync_count{1};
 
 public:

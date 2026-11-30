@@ -747,18 +747,6 @@ static void* GetXmmPointer(void* ctx, u8 index) {
 #undef CASE
 }
 
-static void IncrementRip(void* ctx, u64 length) {
-#if defined(_WIN32)
-    ((EXCEPTION_POINTERS*)ctx)->ContextRecord->Rip += length;
-#elif defined(__APPLE__)
-    ((ucontext_t*)ctx)->uc_mcontext->__ss.__rip += length;
-#elif defined(__FreeBSD__)
-    ((ucontext_t*)ctx)->uc_mcontext.mc_rip += length;
-#else
-    ((ucontext_t*)ctx)->uc_mcontext.gregs[REG_RIP] += length;
-#endif
-}
-
 static bool TryExecuteIllegalInstruction(void* ctx, void* code_address) {
     // We need to decode the instruction to find out what it is. Normally we'd use a fully fleshed
     // out decoder like Zydis, however Zydis does a bunch of stuff that impact performance that we
@@ -834,7 +822,7 @@ static bool TryExecuteIllegalInstruction(void* ctx, void* code_address) {
         memset((u8*)dst + sizeof(u64), 0, sizeof(u64));
         memcpy(dst, &lowQWordDst, sizeof(lowQWordDst));
 
-        IncrementRip(ctx, 4);
+        Common::IncrementRip(ctx, 4);
 
         return true;
     }
@@ -875,7 +863,7 @@ static bool TryExecuteIllegalInstruction(void* ctx, void* code_address) {
         memset((u8*)dst + sizeof(u64), 0, sizeof(u64));
         memcpy(dst, &lowQWordDst, sizeof(lowQWordDst));
 
-        IncrementRip(ctx, 4);
+        Common::IncrementRip(ctx, 4);
 
         return true;
     }
