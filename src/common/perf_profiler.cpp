@@ -101,10 +101,10 @@ struct ThreadCpu {
 std::mutex thread_cpu_mutex;
 std::deque<ThreadCpu> thread_cpu;
 
-u64 ThreadCpuMilliseconds(void* handle) {
+u64 ThreadCpuMilliseconds(const ThreadCpu& thread) {
 #ifdef _WIN32
     FILETIME creation{}, exit{}, kernel{}, user{};
-    if (!GetThreadTimes(static_cast<HANDLE>(handle), &creation, &exit, &kernel, &user)) {
+    if (!GetThreadTimes(thread.handle, &creation, &exit, &kernel, &user)) {
         return 0;
     }
     const auto to_ms = [](const FILETIME& time) {
@@ -115,7 +115,7 @@ u64 ThreadCpuMilliseconds(void* handle) {
     };
     return to_ms(kernel) + to_ms(user);
 #else
-    (void)handle;
+    (void)thread;
     return 0;
 #endif
 }
@@ -132,7 +132,7 @@ std::string TakeThreadCpuShares(double window_ms) {
     {
         std::scoped_lock lock{thread_cpu_mutex};
         for (auto& thread : thread_cpu) {
-            const u64 ms = ThreadCpuMilliseconds(thread.handle);
+            const u64 ms = ThreadCpuMilliseconds(thread);
             const u64 used = ms > thread.last_ms ? ms - thread.last_ms : 0;
             thread.last_ms = ms;
             total_ms += used;
@@ -189,7 +189,6 @@ void AddThreadCpu(std::string_view name) {
         }
     }
 #else
-    void* handle{};
     const u32 thread_id = 0;
 #endif
     ThreadCpu entry;
@@ -202,7 +201,7 @@ void AddThreadCpu(std::string_view name) {
     entry.handle = handle;
 #endif
     entry.thread_id = thread_id;
-    entry.last_ms = ThreadCpuMilliseconds(handle);
+    entry.last_ms = ThreadCpuMilliseconds(entry);
     std::scoped_lock lock{thread_cpu_mutex};
     thread_cpu.push_back(std::move(entry));
 }
