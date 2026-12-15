@@ -357,6 +357,12 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     if (image_info.guest_address == cache_image.info.guest_address) {
         const u32 lhs_block_size = image_info.num_bits * image_info.num_samples;
         const u32 rhs_block_size = cache_image.info.num_bits * cache_image.info.num_samples;
+        if (lhs_block_size == rhs_block_size &&
+            image_info.guest_size == cache_image.info.guest_size &&
+            (image_info.type == AmdGpu::ImageType::Color3D ||
+             cache_image.info.type == AmdGpu::ImageType::Color3D)) {
+            return {ExpandImage(image_info, cache_image_id), -1, -1};
+        }
         if (image_info.BlockDim() != cache_image.info.BlockDim() ||
             lhs_block_size != rhs_block_size) {
             // Very likely this kind of overlap is caused by allocation from a pool.
@@ -372,12 +378,6 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Compressed view of uncompressed image with same block size.
         if (image_info.props.is_block && !cache_image.info.props.is_block) {
-            return {ExpandImage(image_info, cache_image_id), -1, -1};
-        }
-
-        if (image_info.guest_size == cache_image.info.guest_size &&
-            (image_info.type == AmdGpu::ImageType::Color3D ||
-             cache_image.info.type == AmdGpu::ImageType::Color3D)) {
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
@@ -584,19 +584,26 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     const auto new_image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
     RegisterImage(new_image_id);
 
-    auto& src_image = slot_images[image_id];
-    auto& new_image = slot_images[new_image_id];
-
     // Only carry over the old contents when they hold GPU-written data that guest memory lacks.
     // A CPU-dirty source is stale (e.g. a streamed texture rewritten in a reused pool slot);
     // copying it would overwrite the fresh upload with old data.
-    const bool src_has_gpu_data = src_image.HasGpuValidData();
+    const bool src_has_gpu_data = slot_images[image_id].HasGpuValidData();
+    const bool sync_through_guest_memory =
+        src_has_gpu_data && slot_images[image_id].info.type != info.type &&
+        slot_images[image_id].info.guest_size == info.guest_size;
 
+    if (sync_through_guest_memory) {
+        DownloadImageMemory(image_id,
+                            DownloadMemoryFlags::Sync | DownloadMemoryFlags::DiscardBufferCache);
+    }
+
+    auto& new_image = slot_images[new_image_id];
     RefreshImage(new_image);
 
     TrackImage(new_image_id);
     new_image.flags &= ~ImageFlagBits::Dirty;
-    if (src_has_gpu_data) {
+    if (src_has_gpu_data && !sync_through_guest_memory) {
+        auto& src_image = slot_images[image_id];
         runtime.CopyImage(&src_image, &new_image);
     }
     FreeImage(image_id);
