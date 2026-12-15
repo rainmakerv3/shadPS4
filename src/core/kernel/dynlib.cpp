@@ -39,11 +39,6 @@ static std::once_flag lazy_plt_handler_once;
 static std::mutex sx_subr_dynlib;
 static List<RelData> g_rel_data;
 
-struct SymDef {
-    LibraryInfo* object{};
-    const elf_symbol* symbol{};
-};
-
 LibraryInfo::~LibraryInfo() {
     ReleasePerFileInfoObj(*this);
     while (auto* entry = dldags.unlink_after(nullptr)) {

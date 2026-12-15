@@ -326,7 +326,10 @@ KernelError AcquirePerFileInfoObj(LibraryInfo& obj);
 void ReleasePerFileInfoObj(LibraryInfo& obj);
 KernelError DigestDynamic(LibraryInfo& obj);
 
-struct SymDef;
+struct SymDef {
+    LibraryInfo* object{};
+    const elf_symbol* symbol{};
+};
 struct SymLook;
 struct DoneList;
 
